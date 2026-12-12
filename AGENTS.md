@@ -24,3 +24,30 @@
 - Scripts: `npm start` runs with node; `npm run dev` runs with nodemon.
 - `.env` and `node_modules` are gitignored.
 - `.env.example` contains placeholder values only.
+
+Follow AGENTS.md. Review existing index.js and package.json.
+
+Implement B02: Manual Signup API.
+
+- Create POST /api/auth/signup in index.js.
+- Accept name, email and password.
+- Validate required fields, email format and password length.
+- Normalize email and create a unique email index.
+- Reject duplicate email registrations with status 409.
+- Hash passwords using bcrypt with salt rounds 12.
+- Enforce minimum 8 characters and maximum 72 UTF-8 bytes.
+- Store name, email, hashed password and createdAt in users.
+- Return status 201 with safe user information only.
+- Handle validation, duplicate-key and server errors properly.
+- Never return or log passwords or password hashes.
+
+Reuse existing MongoDB connection and installed packages.
+Always write beginner-friendly code with short comments.
+Keep all APIs in index.js.
+
+No login, sessions, JWT, RSA, DH or frontend changes.
+No unnecessary files or dependencies.
+
+Test valid signup, duplicate email and invalid inputs.
+Verify password hashing using a disposable test account.
+Report results and blockers briefly.
