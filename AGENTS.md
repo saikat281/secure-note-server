@@ -10,6 +10,11 @@
 - Never expose or overwrite existing environment secrets.
 - Do not use Better Auth, Firebase, JWT or Mongoose.
 - The only core security algorithms are bcrypt hashing, RSA and classical Diffie-Hellman.
+- Write code for a beginner-level JavaScript student.
+- Use simple async/await, if/else and try/catch.
+- Avoid advanced JavaScript patterns and overengineering.
+- Avoid unnecessary helper functions and abstractions.
+- Add short comments explaining important logic.
 
 ## Backend Phase 1: Server Foundation
 

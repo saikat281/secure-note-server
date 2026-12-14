@@ -499,6 +499,300 @@ app.post("/api/auth/logout", checkCsrfToken, (request, response) => {
   });
 });
 
+// Build the note object that is safe to send to the client.
+function getNoteResponse(note) {
+  return {
+    id: note._id.toString(),
+    ownerId: note.ownerId.toString(),
+    title: note.title,
+    content: note.content,
+    createdAt:
+      note.createdAt instanceof Date
+        ? note.createdAt.toISOString()
+        : note.createdAt,
+    updatedAt:
+      note.updatedAt instanceof Date
+        ? note.updatedAt.toISOString()
+        : note.updatedAt,
+  };
+}
+
+// Notes have a short title and a larger content limit.
+const maximumNoteTitleLength = 200;
+const maximumNoteContentLength = 50000;
+
+// Create a new note for the logged-in user.
+app.post(
+  "/api/notes",
+  requireAuth,
+  checkTrustedOrigin,
+  checkCsrfToken,
+  async (request, response) => {
+    try {
+      if (!notesCollection) {
+        return response.status(503).json({
+          message: "Database is not ready. Please try again.",
+        });
+      }
+
+      const body = request.body || {};
+
+      // Only accept text values and remove extra spaces from the title.
+      const title = typeof body.title === "string" ? body.title.trim() : "";
+      const content = typeof body.content === "string" ? body.content : "";
+
+      // Check the required note fields before saving.
+      const validationErrors = [];
+      if (!title) {
+        validationErrors.push("Title is required.");
+      } else if (title.length > maximumNoteTitleLength) {
+        validationErrors.push(
+          `Title must be ${maximumNoteTitleLength} characters or less.`,
+        );
+      }
+      if (!content.trim()) {
+        validationErrors.push("Content is required.");
+      } else if (content.length > maximumNoteContentLength) {
+        validationErrors.push(
+          `Content must be ${maximumNoteContentLength} characters or less.`,
+        );
+      }
+
+      if (validationErrors.length > 0) {
+        return response.status(400).json({
+          message: "Invalid note details.",
+          errors: validationErrors,
+        });
+      }
+
+      // The owner always comes from the session, never from the request body.
+      const now = new Date();
+      const newNote = {
+        ownerId: request.currentUser._id,
+        title,
+        content,
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      const insertResult = await notesCollection.insertOne(newNote);
+      newNote._id = insertResult.insertedId;
+
+      response.status(201).json({
+        message: "Note created successfully.",
+        note: getNoteResponse(newNote),
+      });
+    } catch (error) {
+      console.error("Create note failed:", error.message);
+      response.status(500).json({
+        message: "Something went wrong. Please try again.",
+      });
+    }
+  },
+);
+
+// List all notes that belong to the logged-in user.
+app.get("/api/notes", requireAuth, async (request, response) => {
+  try {
+    if (!notesCollection) {
+      return response.status(503).json({
+        message: "Database is not ready. Please try again.",
+      });
+    }
+
+    // Only the owner's notes are returned, newest updates first.
+    const notes = await notesCollection
+      .find({ ownerId: request.currentUser._id })
+      .sort({ updatedAt: -1 })
+      .toArray();
+
+    response.json({
+      notes: notes.map(getNoteResponse),
+    });
+  } catch (error) {
+    console.error("List notes failed:", error.message);
+    response.status(500).json({
+      message: "Something went wrong. Please try again.",
+    });
+  }
+});
+
+// Return one note, but only when the logged-in user owns it.
+app.get("/api/notes/:id", requireAuth, async (request, response) => {
+  try {
+    if (!notesCollection) {
+      return response.status(503).json({
+        message: "Database is not ready. Please try again.",
+      });
+    }
+
+    const noteId = request.params.id;
+    if (!ObjectId.isValid(noteId)) {
+      return response.status(400).json({
+        message: "Note ID is invalid.",
+      });
+    }
+
+    const note = await notesCollection.findOne({
+      _id: new ObjectId(noteId),
+      ownerId: request.currentUser._id,
+    });
+
+    if (!note) {
+      return response.status(404).json({
+        message: "Note not found.",
+      });
+    }
+
+    response.json({
+      note: getNoteResponse(note),
+    });
+  } catch (error) {
+    console.error("Get note failed:", error.message);
+    response.status(500).json({
+      message: "Something went wrong. Please try again.",
+    });
+  }
+});
+
+// Update the title and/or content of one note owned by the user.
+app.patch(
+  "/api/notes/:id",
+  requireAuth,
+  checkTrustedOrigin,
+  checkCsrfToken,
+  async (request, response) => {
+    try {
+      if (!notesCollection) {
+        return response.status(503).json({
+          message: "Database is not ready. Please try again.",
+        });
+      }
+
+      const noteId = request.params.id;
+      if (!ObjectId.isValid(noteId)) {
+        return response.status(400).json({
+          message: "Note ID is invalid.",
+        });
+      }
+
+      const body = request.body || {};
+      const changes = {};
+
+      // Validate each field only when it was actually sent.
+      if (body.title !== undefined) {
+        const title = typeof body.title === "string" ? body.title.trim() : "";
+        if (!title) {
+          return response.status(400).json({
+            message: "Title is required.",
+          });
+        }
+        if (title.length > maximumNoteTitleLength) {
+          return response.status(400).json({
+            message: `Title must be ${maximumNoteTitleLength} characters or less.`,
+          });
+        }
+        changes.title = title;
+      }
+
+      if (body.content !== undefined) {
+        const content = typeof body.content === "string" ? body.content : "";
+        if (!content.trim()) {
+          return response.status(400).json({
+            message: "Content is required.",
+          });
+        }
+        if (content.length > maximumNoteContentLength) {
+          return response.status(400).json({
+            message: `Content must be ${maximumNoteContentLength} characters or less.`,
+          });
+        }
+        changes.content = content;
+      }
+
+      // Nothing to change means the request is not useful.
+      if (Object.keys(changes).length === 0) {
+        return response.status(400).json({
+          message: "Please provide a title or content to update.",
+        });
+      }
+
+      changes.updatedAt = new Date();
+
+      // The owner filter makes sure users cannot edit someone else's note.
+      const updateResult = await notesCollection.findOneAndUpdate(
+        {
+          _id: new ObjectId(noteId),
+          ownerId: request.currentUser._id,
+        },
+        { $set: changes },
+        { returnDocument: "after" },
+      );
+
+      if (!updateResult) {
+        return response.status(404).json({
+          message: "Note not found.",
+        });
+      }
+
+      response.json({
+        message: "Note updated successfully.",
+        note: getNoteResponse(updateResult),
+      });
+    } catch (error) {
+      console.error("Update note failed:", error.message);
+      response.status(500).json({
+        message: "Something went wrong. Please try again.",
+      });
+    }
+  },
+);
+
+// Delete one note owned by the user.
+app.delete(
+  "/api/notes/:id",
+  requireAuth,
+  checkTrustedOrigin,
+  checkCsrfToken,
+  async (request, response) => {
+    try {
+      if (!notesCollection) {
+        return response.status(503).json({
+          message: "Database is not ready. Please try again.",
+        });
+      }
+
+      const noteId = request.params.id;
+      if (!ObjectId.isValid(noteId)) {
+        return response.status(400).json({
+          message: "Note ID is invalid.",
+        });
+      }
+
+      // The owner filter makes sure users cannot delete someone else's note.
+      const deleteResult = await notesCollection.deleteOne({
+        _id: new ObjectId(noteId),
+        ownerId: request.currentUser._id,
+      });
+
+      if (deleteResult.deletedCount === 0) {
+        return response.status(404).json({
+          message: "Note not found.",
+        });
+      }
+
+      response.json({
+        message: "Note deleted successfully.",
+      });
+    } catch (error) {
+      console.error("Delete note failed:", error.message);
+      response.status(500).json({
+        message: "Something went wrong. Please try again.",
+      });
+    }
+  },
+);
+
 // Return JSON instead of HTML when a request body is not valid JSON.
 app.use((error, request, response, next) => {
   if (error.type === "entity.parse.failed") {
@@ -535,6 +829,9 @@ async function startServer() {
 
     // One account per email, enforced by the database itself.
     await usersCollection.createIndex({ email: 1 }, { unique: true });
+
+    // Looking up a user's notes is faster with this index.
+    await notesCollection.createIndex({ ownerId: 1, updatedAt: -1 });
 
     app.listen(port, () => {
       console.log(`Server is running on http://localhost:${port}`);
