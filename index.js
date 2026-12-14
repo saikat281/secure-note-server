@@ -12,6 +12,7 @@ import bcrypt from "bcrypt";
 import session from "express-session";
 import MongoStore from "connect-mongo";
 import { MongoClient, ObjectId } from "mongodb";
+import { generateRSAKeys } from "./rsa.js";
 
 // Load values from .env without printing any secrets.
 dotenv.config();
@@ -497,6 +498,104 @@ app.post("/api/auth/logout", checkCsrfToken, (request, response) => {
       message: "Logged out successfully.",
     });
   });
+});
+
+// Generate an RSA key pair for the logged-in user.
+// Only the public key is stored in MongoDB. The private key is returned once.
+app.post(
+  "/api/rsa/generate-keys",
+  requireAuth,
+  checkTrustedOrigin,
+  checkCsrfToken,
+  async (request, response) => {
+    try {
+      // Never let the browser or a proxy cache the private key response.
+      response.set("Cache-Control", "no-store");
+
+      if (!usersCollection) {
+        return response.status(503).json({
+          message: "Database is not ready. Please try again.",
+        });
+      }
+
+      // If this user already has a key, do not make a new one.
+      if (request.currentUser.rsaPublicKey) {
+        return response.status(409).json({
+          message: "An RSA key pair already exists for this account.",
+        });
+      }
+
+      // Create a new 2048-bit RSA key pair.
+      const generatedKeys = await generateRSAKeys();
+      const keyCreatedAt = new Date();
+
+      // Save only the public key. The filter also blocks concurrent overwrites.
+      const updateResult = await usersCollection.updateOne(
+        { _id: request.currentUser._id, rsaPublicKey: { $exists: false } },
+        {
+          $set: {
+            rsaPublicKey: generatedKeys.publicKey,
+            rsaKeyCreatedAt: keyCreatedAt,
+          },
+        },
+      );
+
+      // If another request saved a key first, tell the user clearly.
+      if (updateResult.matchedCount === 0) {
+        return response.status(409).json({
+          message: "An RSA key pair already exists for this account.",
+        });
+      }
+
+      // Return both keys only this one time. The private key is not stored.
+      return response.status(201).json({
+        message:
+          "RSA key pair created. Save your private key now. It will not be shown again.",
+        publicKey: generatedKeys.publicKey,
+        privateKey: generatedKeys.privateKey,
+        keyCreatedAt: keyCreatedAt.toISOString(),
+      });
+    } catch (error) {
+      console.error("RSA key generation failed:", error.message);
+      return response.status(500).json({
+        message: "Something went wrong. Please try again.",
+      });
+    }
+  },
+);
+
+// Return the logged-in user's public RSA key.
+app.get("/api/rsa/public-key", requireAuth, async (request, response) => {
+  try {
+    if (!usersCollection) {
+      return response.status(503).json({
+        message: "Database is not ready. Please try again.",
+      });
+    }
+
+    // If no key was created yet, send a clear message.
+    if (!request.currentUser.rsaPublicKey) {
+      return response.status(404).json({
+        message: "No RSA public key found for this account.",
+        hasKey: false,
+      });
+    }
+
+    // Only public key information is returned here.
+    return response.json({
+      hasKey: true,
+      publicKey: request.currentUser.rsaPublicKey,
+      keyCreatedAt:
+        request.currentUser.rsaKeyCreatedAt instanceof Date
+          ? request.currentUser.rsaKeyCreatedAt.toISOString()
+          : request.currentUser.rsaKeyCreatedAt,
+    });
+  } catch (error) {
+    console.error("Public key lookup failed:", error.message);
+    return response.status(500).json({
+      message: "Something went wrong. Please try again.",
+    });
+  }
 });
 
 // Build the note object that is safe to send to the client.

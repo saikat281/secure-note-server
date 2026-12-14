@@ -56,3 +56,33 @@ No unnecessary files or dependencies.
 Test valid signup, duplicate email and invalid inputs.
 Verify password hashing using a disposable test account.
 Report results and blockers briefly.
+
+## B07.2: RSA Key Management Backend
+
+- Added `POST /api/rsa/generate-keys` and `GET /api/rsa/public-key` in `index.js`.
+- Reused `generateRSAKeys()` from `rsa.js` (Node built-in `crypto`, 2048-bit RSA, PEM keys).
+- `POST /api/rsa/generate-keys` is protected by `requireAuth`, `checkTrustedOrigin`, and `checkCsrfToken`.
+- It generates a key pair for the current user and saves only `rsaPublicKey` and `rsaKeyCreatedAt` in the `users` document.
+- It prevents overwriting existing keys, including concurrent requests, with a conditional MongoDB update (`rsaPublicKey` must not exist). If a key already exists, it returns `409`.
+- On success it returns `201`, `Cache-Control: no-store`, the public key, the private key, and `keyCreatedAt`. The private key is returned only this one time and is never saved or logged.
+- `GET /api/rsa/public-key` is protected by `requireAuth`. It returns the user's public key and creation date, or a clear `404` response (`hasKey: false`) when no key exists.
+- No private key is returned by any other API.
+
+### Test results
+
+- Disposable test account: signup/login worked.
+- `POST /api/rsa/generate-keys` without auth returned `401`; missing CSRF returned `403`; wrong origin returned `403`.
+- `GET /api/rsa/public-key` before generation returned `404` with `hasKey: false`.
+- Successful generation returned `201`, `Cache-Control: no-store`, PEM public/private keys, and `keyCreatedAt`.
+- Duplicate generation returned `409` and did not return a private key.
+- `GET /api/rsa/public-key` after generation returned `200` with the same public key and created date, and no private key.
+- Concurrent generation requests (4 at once) produced one `201` and three `409` responses; only one response contained a private key.
+- MongoDB check confirmed test user documents contained `rsaPublicKey` and `rsaKeyCreatedAt` only, with no private key field/value stored. Test users/sessions were cleaned up.
+
+### Blockers
+
+- None blocking. Local `node_modules` were present from earlier work; no new packages were needed.
+
+### Next phase
+
+- Add frontend flow for generating/saving the private key safely (user-controlled storage), then use RSA public keys for note sharing/encryption workflows. No Diffie-Hellman yet.
