@@ -88,6 +88,53 @@ Only public RSA keys are stored. Private RSA and DH keys are never saved or logg
 - The only allowed security algorithms are bcrypt hashing, RSA and classical Diffie-Hellman. No ECDH, no JWT, no Better Auth, no Firebase, no Mongoose.
 - Diffie-Hellman always uses the standardized modp14 (2048-bit) group and is used only in Security Lab work, not by production APIs. Keys and shared secrets are Base64 text and are never logged or stored.
 
+## B09.1: RSA Note Sharing Backend (completed)
+
+### Changed files
+
+- `index.js` - added 4 shared-note APIs, shared-note response formatting, and `sharedNotes` indexes.
+- `AGENTS.md` - recorded B09.1 details and status.
+
+`rsa.js`, `dh.js`, `package.json`, and existing auth/notes/RSA behavior were not rewritten.
+
+### Features / APIs
+
+- `POST /api/notes/:id/share` (auth + trusted origin + CSRF)
+  - Request: `{ "recipientEmail": "user@example.com" }` (normalized with trim + lowercase)
+  - Checks: valid note ObjectId, valid email, owner owns note, recipient exists, not self-sharing, recipient has `rsaPublicKey`.
+  - Builds JSON snapshot `{"title":"...","content":"..."}` and validates full payload size with `Buffer.byteLength(payload, "utf8")` (max 190 bytes).
+  - Encrypts snapshot with recipient public key via `encryptMessage()`.
+  - Stores only encrypted snapshot metadata in `sharedNotes`.
+  - Response `201`: `{ message, sharedNote: { id, noteId, senderId, senderEmail, recipientId, recipientName, recipientEmail, algorithm, createdAt } }` (no ciphertext/private key/plaintext).
+- `GET /api/shared-notes/sent` (auth)
+  - Returns only current user's sent shares, newest first.
+  - Response `200`: `{ sharedNotes: [ { id, noteId, senderId, senderName, senderEmail, recipientId, recipientName, recipientEmail, encryptedContent, algorithm, createdAt } ] }`
+- `GET /api/shared-notes/received` (auth)
+  - Returns only current user's received shares, newest first.
+  - Same safe shape as sent list.
+- `POST /api/shared-notes/:id/decrypt` (auth + trusted origin + CSRF)
+  - Request: `{ "privateKey": "-----BEGIN PRIVATE KEY-----..." }`
+  - Sets `Cache-Control: no-store`.
+  - Checks: valid shared-note ObjectId, private key present, shared note belongs to current recipient, recipient has saved public key.
+  - Verifies supplied private key matches recipient's stored public key (derives public key and compares PEM).
+  - Decrypts with `decryptMessage()`, parses JSON, validates `title`/`content` strings.
+  - Response `200`: `{ message, sharedNoteId, note: { title, content } }`
+  - Private key and decrypted content are never stored or logged.
+
+### Database (`sharedNotes`)
+
+Stored fields:
+- `noteId` (ObjectId)
+- `senderId` (ObjectId)
+- `recipientId` (ObjectId)
+- `encryptedContent` (Base64 ciphertext string)
+- `algorithm` (`RSA-OAEP-SHA-256`)
+- `createdAt` (Date)
+
+Indexes: `{ senderId: 1, createdAt: -1 }`, `{ recipientId: 1, createdAt: -1 }`.
+
+No plaintext title/content and no private keys are stored in `sharedNotes`. Shared records are independent snapshots (editing/deleting original note does not change them).
+
 ## Current Status and Next Phase
 
 All backend phases above are implemented and manually tested. No automated tests.
@@ -98,11 +145,11 @@ All backend phases above are implemented and manually tested. No automated tests
 
 **B08.3:** skipped. DH is no longer part of the production roadmap.
 
-**Removal tests:** server starts; signup, login, `me`, logout, note create/list/read/update/delete, RSA key generation and RSA public-key lookup all pass; `dh.js` still generates keys and matching secrets; all five removed DH routes return 404; restarting the server leaves `dhExchanges` unchanged (exists, 0 documents).
+**B09.1 (completed):** RSA encrypted note sharing backend implemented with the 4 endpoints above. Manual API tests passed (disposable accounts): successful share + decrypt; sent/received isolation; wrong private key rejected; unauthorized decrypt rejected; unknown recipient/recipient without RSA key rejected; self-share and non-owner share rejected; invalid ObjectIds/missing fields rejected; exact 190-byte payload accepted and decrypted; 191-byte and oversized Unicode payloads rejected; auth/origin/CSRF protection enforced; editing/deleting original note did not affect shared snapshot; MongoDB shared-note docs contained only encrypted snapshot/metadata (no plaintext title/content, no private key). Existing auth, notes, and RSA APIs still passed smoke checks. Disposable test users/notes/shared records/sessions were cleaned up.
 
 **Blockers:** none.
 
-**Next phase:** B09.1 RSA Note Sharing Backend.
+**Next phase:** B09.2 Send Note Frontend Integration.
 
 After every implementation phase, update this file with: completed phase, changed files, features, test results, blockers and the next phase. Do not paste full prompts or secrets.
 

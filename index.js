@@ -12,7 +12,7 @@ import bcrypt from "bcrypt";
 import session from "express-session";
 import MongoStore from "connect-mongo";
 import { MongoClient, ObjectId } from "mongodb";
-import { generateRSAKeys } from "./rsa.js";
+import { generateRSAKeys, encryptMessage, decryptMessage } from "./rsa.js";
 
 // Load values from .env without printing any secrets.
 dotenv.config();
@@ -620,6 +620,26 @@ function getNoteResponse(note) {
 const maximumNoteTitleLength = 200;
 const maximumNoteContentLength = 50000;
 
+// Turn a shared note record into safe JSON for the sender or recipient.
+function getSharedNoteResponse(sharedNote) {
+  return {
+    id: sharedNote._id.toString(),
+    noteId: sharedNote.noteId.toString(),
+    senderId: sharedNote.senderId.toString(),
+    senderName: sharedNote.senderName,
+    senderEmail: sharedNote.senderEmail,
+    recipientId: sharedNote.recipientId.toString(),
+    recipientName: sharedNote.recipientName,
+    recipientEmail: sharedNote.recipientEmail,
+    encryptedContent: sharedNote.encryptedContent,
+    algorithm: sharedNote.algorithm,
+    createdAt:
+      sharedNote.createdAt instanceof Date
+        ? sharedNote.createdAt.toISOString()
+        : sharedNote.createdAt,
+  };
+}
+
 // Create a new note for the logged-in user.
 app.post(
   "/api/notes",
@@ -892,6 +912,363 @@ app.delete(
   },
 );
 
+// Share one of your notes with another user by email.
+app.post(
+  "/api/notes/:id/share",
+  requireAuth,
+  checkTrustedOrigin,
+  checkCsrfToken,
+  async (request, response) => {
+    try {
+      if (!usersCollection || !notesCollection || !sharedNotesCollection) {
+        return response.status(503).json({
+          message: "Database is not ready. Please try again.",
+        });
+      }
+
+      const noteId = request.params.id;
+
+      // Make sure the note id is a valid MongoDB id.
+      if (!ObjectId.isValid(noteId)) {
+        return response.status(400).json({
+          message: "Invalid note id.",
+        });
+      }
+
+      const body = request.body || {};
+      const recipientEmail =
+        typeof body.recipientEmail === "string"
+          ? body.recipientEmail.trim().toLowerCase()
+          : "";
+
+      // The sender must choose a recipient by email.
+      if (!recipientEmail || !emailPattern.test(recipientEmail)) {
+        return response.status(400).json({
+          message: "Please enter a valid recipient email.",
+        });
+      }
+
+      // Do not allow sharing a note with yourself.
+      if (recipientEmail === request.currentUser.email) {
+        return response.status(400).json({
+          message: "You cannot share a note with yourself.",
+        });
+      }
+
+      // Only the owner can share this note.
+      const note = await notesCollection.findOne({
+        _id: new ObjectId(noteId),
+        ownerId: request.currentUser._id,
+      });
+
+      if (!note) {
+        return response.status(404).json({
+          message: "Note not found.",
+        });
+      }
+
+      // Find the person who will receive the shared note.
+      const recipientUser = await usersCollection.findOne({
+        email: recipientEmail,
+      });
+
+      if (!recipientUser) {
+        return response.status(404).json({
+          message: "Recipient not found.",
+        });
+      }
+
+      // The recipient needs a public key so we can encrypt the note.
+      if (!recipientUser.rsaPublicKey) {
+        return response.status(400).json({
+          message: "Recipient has not created an RSA public key yet.",
+        });
+      }
+
+      // Put the title and content together as one JSON string.
+      // This is the snapshot that will be encrypted.
+      const notePayload = JSON.stringify({
+        title: note.title,
+        content: note.content,
+      });
+
+      // RSA has a size limit, so we check the full JSON payload size.
+      const payloadByteLength = Buffer.byteLength(notePayload, "utf8");
+      if (payloadByteLength > 190) {
+        return response.status(400).json({
+          message:
+            "This note is too large to share with RSA. The full note JSON must be 190 UTF-8 bytes or less.",
+        });
+      }
+
+      // Encrypt the note snapshot with the recipient's public key.
+      const encryptedContent = encryptMessage(
+        notePayload,
+        recipientUser.rsaPublicKey,
+      );
+
+      // Save only the encrypted snapshot and sharing details.
+      const sharedNote = {
+        noteId: note._id,
+        senderId: request.currentUser._id,
+        recipientId: recipientUser._id,
+        encryptedContent: encryptedContent,
+        algorithm: "RSA-OAEP-SHA-256",
+        createdAt: new Date(),
+      };
+
+      const insertResult = await sharedNotesCollection.insertOne(sharedNote);
+
+      return response.status(201).json({
+        message: "Note shared successfully.",
+        sharedNote: {
+          id: insertResult.insertedId.toString(),
+          noteId: sharedNote.noteId.toString(),
+          senderId: sharedNote.senderId.toString(),
+          senderEmail: request.currentUser.email,
+          recipientId: sharedNote.recipientId.toString(),
+          recipientName: recipientUser.name,
+          recipientEmail: recipientUser.email,
+          algorithm: sharedNote.algorithm,
+          createdAt: sharedNote.createdAt.toISOString(),
+        },
+      });
+    } catch (error) {
+      // Log only a simple reason, never note content or keys.
+      console.error("Share note failed:", error.message);
+      return response.status(500).json({
+        message: "Something went wrong. Please try again.",
+      });
+    }
+  },
+);
+
+// Show notes that the logged-in user has shared with others.
+app.get("/api/shared-notes/sent", requireAuth, async (request, response) => {
+  try {
+    if (!sharedNotesCollection || !usersCollection) {
+      return response.status(503).json({
+        message: "Database is not ready. Please try again.",
+      });
+    }
+
+    // Only get notes sent by the current user, newest first.
+    const sharedNotes = await sharedNotesCollection
+      .find({ senderId: request.currentUser._id })
+      .sort({ createdAt: -1 })
+      .toArray();
+
+    const safeSharedNotes = [];
+
+    // Add safe recipient details for each shared note.
+    for (const sharedNote of sharedNotes) {
+      const recipientUser = await usersCollection.findOne({
+        _id: sharedNote.recipientId,
+      });
+
+      sharedNote.senderName = request.currentUser.name;
+      sharedNote.senderEmail = request.currentUser.email;
+      sharedNote.recipientName = recipientUser ? recipientUser.name : "Unknown";
+      sharedNote.recipientEmail = recipientUser
+        ? recipientUser.email
+        : "Unknown";
+
+      safeSharedNotes.push(getSharedNoteResponse(sharedNote));
+    }
+
+    return response.json({
+      sharedNotes: safeSharedNotes,
+    });
+  } catch (error) {
+    console.error("List sent shared notes failed:", error.message);
+    return response.status(500).json({
+      message: "Something went wrong. Please try again.",
+    });
+  }
+});
+
+// Show notes that other users have shared with the logged-in user.
+app.get(
+  "/api/shared-notes/received",
+  requireAuth,
+  async (request, response) => {
+    try {
+      if (!sharedNotesCollection || !usersCollection) {
+        return response.status(503).json({
+          message: "Database is not ready. Please try again.",
+        });
+      }
+
+      // Only get notes received by the current user, newest first.
+      const sharedNotes = await sharedNotesCollection
+        .find({ recipientId: request.currentUser._id })
+        .sort({ createdAt: -1 })
+        .toArray();
+
+      const safeSharedNotes = [];
+
+      // Add safe sender details for each shared note.
+      for (const sharedNote of sharedNotes) {
+        const senderUser = await usersCollection.findOne({
+          _id: sharedNote.senderId,
+        });
+
+        sharedNote.senderName = senderUser ? senderUser.name : "Unknown";
+        sharedNote.senderEmail = senderUser ? senderUser.email : "Unknown";
+        sharedNote.recipientName = request.currentUser.name;
+        sharedNote.recipientEmail = request.currentUser.email;
+
+        safeSharedNotes.push(getSharedNoteResponse(sharedNote));
+      }
+
+      return response.json({
+        sharedNotes: safeSharedNotes,
+      });
+    } catch (error) {
+      console.error("List received shared notes failed:", error.message);
+      return response.status(500).json({
+        message: "Something went wrong. Please try again.",
+      });
+    }
+  },
+);
+
+// Decrypt a shared note for the intended recipient.
+app.post(
+  "/api/shared-notes/:id/decrypt",
+  requireAuth,
+  checkTrustedOrigin,
+  checkCsrfToken,
+  async (request, response) => {
+    try {
+      // Never let the browser or a proxy cache private key or decrypted data.
+      response.set("Cache-Control", "no-store");
+
+      if (!sharedNotesCollection) {
+        return response.status(503).json({
+          message: "Database is not ready. Please try again.",
+        });
+      }
+
+      const sharedNoteId = request.params.id;
+
+      // Make sure the shared note id is valid.
+      if (!ObjectId.isValid(sharedNoteId)) {
+        return response.status(400).json({
+          message: "Invalid shared note id.",
+        });
+      }
+
+      const body = request.body || {};
+      const privateKey =
+        typeof body.privateKey === "string" ? body.privateKey : "";
+
+      // The recipient must provide their private key.
+      if (!privateKey.trim()) {
+        return response.status(400).json({
+          message: "Private key is required.",
+        });
+      }
+
+      // Only the intended recipient can read this shared note.
+      const sharedNote = await sharedNotesCollection.findOne({
+        _id: new ObjectId(sharedNoteId),
+        recipientId: request.currentUser._id,
+      });
+
+      if (!sharedNote) {
+        return response.status(404).json({
+          message: "Shared note not found.",
+        });
+      }
+
+      // The recipient must have a public key on their account.
+      if (!request.currentUser.rsaPublicKey) {
+        return response.status(400).json({
+          message: "No RSA public key found for this account.",
+        });
+      }
+
+      // Check that the private key is valid and matches the saved public key.
+      let publicKeyFromPrivateKey = "";
+      try {
+        const privateKeyObject = crypto.createPrivateKey(privateKey);
+        const publicKeyObject = crypto.createPublicKey(privateKeyObject);
+        publicKeyFromPrivateKey = publicKeyObject.export({
+          type: "spki",
+          format: "pem",
+        });
+      } catch (error) {
+        return response.status(400).json({
+          message: "Invalid private key.",
+        });
+      }
+
+      // Compare the derived public key with the stored public key.
+      const storedPublicKeyObject = crypto.createPublicKey(
+        request.currentUser.rsaPublicKey,
+      );
+      const storedPublicKey = storedPublicKeyObject.export({
+        type: "spki",
+        format: "pem",
+      });
+
+      if (publicKeyFromPrivateKey !== storedPublicKey) {
+        return response.status(400).json({
+          message: "This private key does not match your saved public key.",
+        });
+      }
+
+      // Decrypt the stored ciphertext using the recipient's private key.
+      let decryptedText = "";
+      try {
+        decryptedText = decryptMessage(sharedNote.encryptedContent, privateKey);
+      } catch (error) {
+        return response.status(400).json({
+          message: "Could not decrypt this shared note. Check the private key.",
+        });
+      }
+
+      // Turn the decrypted JSON text back into a note object.
+      let decryptedNote = null;
+      try {
+        decryptedNote = JSON.parse(decryptedText);
+      } catch (error) {
+        return response.status(400).json({
+          message: "Decrypted data is not valid note content.",
+        });
+      }
+
+      // Make sure the decrypted data has the expected fields.
+      if (
+        !decryptedNote ||
+        typeof decryptedNote.title !== "string" ||
+        typeof decryptedNote.content !== "string"
+      ) {
+        return response.status(400).json({
+          message: "Decrypted data is not valid note content.",
+        });
+      }
+
+      // Return the decrypted note. We do not store it.
+      return response.json({
+        message: "Shared note decrypted successfully.",
+        sharedNoteId: sharedNote._id.toString(),
+        note: {
+          title: decryptedNote.title,
+          content: decryptedNote.content,
+        },
+      });
+    } catch (error) {
+      // Log only a simple reason, never private keys or decrypted content.
+      console.error("Decrypt shared note failed:", error.message);
+      return response.status(500).json({
+        message: "Something went wrong. Please try again.",
+      });
+    }
+  },
+);
+
 // Return JSON instead of HTML when a request body is not valid JSON.
 app.use((error, request, response, next) => {
   if (error.type === "entity.parse.failed") {
@@ -931,6 +1308,10 @@ async function startServer() {
 
     // Looking up a user's notes is faster with this index.
     await notesCollection.createIndex({ ownerId: 1, updatedAt: -1 });
+
+    // These indexes make shared note lookups faster.
+    await sharedNotesCollection.createIndex({ senderId: 1, createdAt: -1 });
+    await sharedNotesCollection.createIndex({ recipientId: 1, createdAt: -1 });
 
     app.listen(port, () => {
       console.log(`Server is running on http://localhost:${port}`);
