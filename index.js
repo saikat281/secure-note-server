@@ -14,6 +14,7 @@ import MongoStore from "connect-mongo";
 import { MongoClient, ObjectId } from "mongodb";
 import { performance } from "node:perf_hooks";
 import { generateRSAKeys, encryptMessage, decryptMessage } from "./rsa.js";
+import { generateDHKeys, computeSharedSecret } from "./dh.js";
 
 // Load values from .env without printing any secrets.
 dotenv.config();
@@ -1451,6 +1452,557 @@ app.delete(
       });
     } catch (error) {
       console.error("Clear security activities failed:", error.message);
+      return response.status(500).json({
+        message: "Something went wrong. Please try again.",
+      });
+    }
+  },
+);
+
+// Simple per-user limit for the expensive Security Lab operations.
+// It is kept in memory and resets when the server restarts.
+const labRequestWindowMs = 60 * 1000; // 1 minute
+const maximumLabRequests = 30;
+const labRequestCounts = new Map();
+
+function checkLabRateLimit(request, response, next) {
+  const userId = request.currentUser._id.toString();
+  const record = labRequestCounts.get(userId);
+
+  // Start a new counting window after the old one expires.
+  if (!record || Date.now() - record.firstRequestAt > labRequestWindowMs) {
+    labRequestCounts.set(userId, { count: 1, firstRequestAt: Date.now() });
+    return next();
+  }
+
+  if (record.count >= maximumLabRequests) {
+    response.set("Retry-After", String(labRequestWindowMs / 1000));
+    return response.status(429).json({
+      message: "Too many Security Lab requests. Please try again later.",
+    });
+  }
+
+  record.count += 1;
+  next();
+}
+
+// Accept only the 2048-bit RSA public keys this project uses.
+function isSupportedRSAPublicKey(publicKey) {
+  if (typeof publicKey !== "string" || publicKey.trim() === "") {
+    return false;
+  }
+
+  try {
+    const keyObject = crypto.createPublicKey(publicKey);
+    return (
+      keyObject.asymmetricKeyType === "rsa" &&
+      keyObject.asymmetricKeyDetails.modulusLength === 2048
+    );
+  } catch (error) {
+    return false;
+  }
+}
+
+// Accept only the 2048-bit RSA private keys this project uses.
+function isSupportedRSAPrivateKey(privateKey) {
+  if (typeof privateKey !== "string" || privateKey.trim() === "") {
+    return false;
+  }
+
+  try {
+    const keyObject = crypto.createPrivateKey(privateKey);
+    return (
+      keyObject.asymmetricKeyType === "rsa" &&
+      keyObject.asymmetricKeyDetails.modulusLength === 2048
+    );
+  } catch (error) {
+    return false;
+  }
+}
+
+// A bcrypt hash must use the cost (salt rounds) this project supports.
+function isSupportedBcryptHash(hash) {
+  if (typeof hash !== "string") {
+    return false;
+  }
+
+  const match = /^\$2[aby]\$(\d{2})\$[./A-Za-z0-9]{53}$/.exec(hash.trim());
+  return Boolean(match) && Number(match[1]) === saltRounds;
+}
+
+// A 2048-bit RSA ciphertext is exactly 256 bytes in Base64.
+function isSupportedRSACiphertext(ciphertext) {
+  if (typeof ciphertext !== "string" || ciphertext.trim() === "") {
+    return false;
+  }
+
+  const cleanCiphertext = ciphertext.trim();
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(cleanCiphertext)) {
+    return false;
+  }
+
+  return Buffer.from(cleanCiphertext, "base64").length === 256;
+}
+
+// Hash a sample password in the lab. Real account passwords are not used.
+app.post(
+  "/api/lab/hashing/hash",
+  requireAuth,
+  checkTrustedOrigin,
+  checkCsrfToken,
+  checkLabRateLimit,
+  async (request, response) => {
+    response.set("Cache-Control", "no-store");
+
+    try {
+      const body = request.body || {};
+      const password = typeof body.password === "string" ? body.password : "";
+
+      if (!password) {
+        return response.status(400).json({
+          message: "A sample password is required.",
+        });
+      }
+
+      if (Buffer.byteLength(password, "utf8") > maximumPasswordBytes) {
+        return response.status(400).json({
+          message: `Sample password must be ${maximumPasswordBytes} UTF-8 bytes or less.`,
+        });
+      }
+
+      const hashStartTime = performance.now();
+      let hash;
+      try {
+        hash = await bcrypt.hash(password, saltRounds);
+      } catch (hashError) {
+        await recordSecurityActivity(
+          request.currentUser._id,
+          "bcrypt",
+          "lab-hash-password",
+          performance.now() - hashStartTime,
+          "failed",
+        );
+        throw hashError;
+      }
+      const duration = performance.now() - hashStartTime;
+
+      await recordSecurityActivity(
+        request.currentUser._id,
+        "bcrypt",
+        "lab-hash-password",
+        duration,
+        "success",
+      );
+
+      return response.json({ hash, duration });
+    } catch (error) {
+      console.error("Lab hash failed:", error.message);
+      return response.status(500).json({
+        message: "Something went wrong. Please try again.",
+      });
+    }
+  },
+);
+
+// Check a sample password against a bcrypt hash in the lab.
+app.post(
+  "/api/lab/hashing/verify",
+  requireAuth,
+  checkTrustedOrigin,
+  checkCsrfToken,
+  checkLabRateLimit,
+  async (request, response) => {
+    response.set("Cache-Control", "no-store");
+
+    try {
+      const body = request.body || {};
+      const password = typeof body.password === "string" ? body.password : "";
+      const hash = typeof body.hash === "string" ? body.hash.trim() : "";
+
+      if (!password) {
+        return response.status(400).json({
+          message: "A sample password is required.",
+        });
+      }
+
+      if (Buffer.byteLength(password, "utf8") > maximumPasswordBytes) {
+        return response.status(400).json({
+          message: `Sample password must be ${maximumPasswordBytes} UTF-8 bytes or less.`,
+        });
+      }
+
+      if (!isSupportedBcryptHash(hash)) {
+        return response.status(400).json({
+          message: `Hash must be a bcrypt hash with cost ${saltRounds}.`,
+        });
+      }
+
+      const verifyStartTime = performance.now();
+      let matched;
+      try {
+        matched = await bcrypt.compare(password, hash);
+      } catch (verifyError) {
+        await recordSecurityActivity(
+          request.currentUser._id,
+          "bcrypt",
+          "lab-verify-password",
+          performance.now() - verifyStartTime,
+          "failed",
+        );
+        throw verifyError;
+      }
+      const duration = performance.now() - verifyStartTime;
+
+      // A wrong sample password is a real verification failure.
+      await recordSecurityActivity(
+        request.currentUser._id,
+        "bcrypt",
+        "lab-verify-password",
+        duration,
+        matched ? "success" : "failed",
+      );
+
+      return response.json({ matched, duration });
+    } catch (error) {
+      console.error("Lab verify failed:", error.message);
+      return response.status(500).json({
+        message: "Something went wrong. Please try again.",
+      });
+    }
+  },
+);
+
+// Create temporary RSA keys for the lab. Account keys are not touched.
+app.post(
+  "/api/lab/rsa/generate-keys",
+  requireAuth,
+  checkTrustedOrigin,
+  checkCsrfToken,
+  checkLabRateLimit,
+  async (request, response) => {
+    response.set("Cache-Control", "no-store");
+
+    try {
+      const keyStartTime = performance.now();
+      let generatedKeys;
+      try {
+        generatedKeys = await generateRSAKeys();
+      } catch (keyError) {
+        await recordSecurityActivity(
+          request.currentUser._id,
+          "RSA",
+          "lab-generate-keypair",
+          performance.now() - keyStartTime,
+          "failed",
+        );
+        throw keyError;
+      }
+      const duration = performance.now() - keyStartTime;
+
+      await recordSecurityActivity(
+        request.currentUser._id,
+        "RSA",
+        "lab-generate-keypair",
+        duration,
+        "success",
+      );
+
+      return response.json({
+        publicKey: generatedKeys.publicKey,
+        privateKey: generatedKeys.privateKey,
+        duration,
+      });
+    } catch (error) {
+      console.error("Lab RSA key generation failed:", error.message);
+      return response.status(500).json({
+        message: "Something went wrong. Please try again.",
+      });
+    }
+  },
+);
+
+// Encrypt a sample message with a supplied lab public key.
+app.post(
+  "/api/lab/rsa/encrypt",
+  requireAuth,
+  checkTrustedOrigin,
+  checkCsrfToken,
+  checkLabRateLimit,
+  async (request, response) => {
+    response.set("Cache-Control", "no-store");
+
+    try {
+      const body = request.body || {};
+      const message = typeof body.message === "string" ? body.message : "";
+      const publicKey =
+        typeof body.publicKey === "string" ? body.publicKey.trim() : "";
+
+      if (!message) {
+        return response.status(400).json({
+          message: "A sample message is required.",
+        });
+      }
+
+      if (Buffer.byteLength(message, "utf8") > 190) {
+        return response.status(400).json({
+          message: "Sample message must be 190 UTF-8 bytes or less.",
+        });
+      }
+
+      if (!isSupportedRSAPublicKey(publicKey)) {
+        return response.status(400).json({
+          message: "Public key must be a 2048-bit RSA PEM public key.",
+        });
+      }
+
+      const encryptStartTime = performance.now();
+      let ciphertext;
+      try {
+        ciphertext = encryptMessage(message, publicKey);
+      } catch (encryptError) {
+        await recordSecurityActivity(
+          request.currentUser._id,
+          "RSA",
+          "lab-encrypt",
+          performance.now() - encryptStartTime,
+          "failed",
+        );
+        return response.status(400).json({
+          message: "Could not encrypt with this public key.",
+        });
+      }
+      const duration = performance.now() - encryptStartTime;
+
+      await recordSecurityActivity(
+        request.currentUser._id,
+        "RSA",
+        "lab-encrypt",
+        duration,
+        "success",
+      );
+
+      return response.json({ ciphertext, duration });
+    } catch (error) {
+      console.error("Lab RSA encrypt failed:", error.message);
+      return response.status(500).json({
+        message: "Something went wrong. Please try again.",
+      });
+    }
+  },
+);
+
+// Decrypt a sample ciphertext with a supplied lab private key.
+app.post(
+  "/api/lab/rsa/decrypt",
+  requireAuth,
+  checkTrustedOrigin,
+  checkCsrfToken,
+  checkLabRateLimit,
+  async (request, response) => {
+    response.set("Cache-Control", "no-store");
+
+    try {
+      const body = request.body || {};
+      const ciphertext =
+        typeof body.ciphertext === "string" ? body.ciphertext.trim() : "";
+      const privateKey =
+        typeof body.privateKey === "string" ? body.privateKey.trim() : "";
+
+      if (!isSupportedRSACiphertext(ciphertext)) {
+        return response.status(400).json({
+          message: "Ciphertext must be a 256-byte RSA ciphertext in Base64.",
+        });
+      }
+
+      if (!isSupportedRSAPrivateKey(privateKey)) {
+        return response.status(400).json({
+          message: "Private key must be a 2048-bit RSA PEM private key.",
+        });
+      }
+
+      const decryptStartTime = performance.now();
+      let decryptedMessage;
+      try {
+        decryptedMessage = decryptMessage(ciphertext, privateKey);
+      } catch (decryptError) {
+        await recordSecurityActivity(
+          request.currentUser._id,
+          "RSA",
+          "lab-decrypt",
+          performance.now() - decryptStartTime,
+          "failed",
+        );
+        return response.status(400).json({
+          message: "Could not decrypt. Check the private key and ciphertext.",
+        });
+      }
+      const duration = performance.now() - decryptStartTime;
+
+      await recordSecurityActivity(
+        request.currentUser._id,
+        "RSA",
+        "lab-decrypt",
+        duration,
+        "success",
+      );
+
+      return response.json({ decryptedMessage, duration });
+    } catch (error) {
+      console.error("Lab RSA decrypt failed:", error.message);
+      return response.status(500).json({
+        message: "Something went wrong. Please try again.",
+      });
+    }
+  },
+);
+
+// Show a complete classical Diffie-Hellman exchange with temporary keys.
+app.post(
+  "/api/lab/dh/demonstrate",
+  requireAuth,
+  checkTrustedOrigin,
+  checkCsrfToken,
+  checkLabRateLimit,
+  async (request, response) => {
+    response.set("Cache-Control", "no-store");
+
+    try {
+      // Read the standard modp14 group values.
+      const group = crypto.getDiffieHellman("modp14");
+      const prime = group.getPrime();
+      const generator = group.getGenerator();
+
+      // Generate temporary keys for both demonstration participants.
+      const aliceKeyStartTime = performance.now();
+      let aliceKeys;
+      try {
+        aliceKeys = generateDHKeys();
+      } catch (error) {
+        await recordSecurityActivity(
+          request.currentUser._id,
+          "DH",
+          "lab-generate-keypair",
+          performance.now() - aliceKeyStartTime,
+          "failed",
+        );
+        throw error;
+      }
+      const aliceKeyDuration = performance.now() - aliceKeyStartTime;
+      await recordSecurityActivity(
+        request.currentUser._id,
+        "DH",
+        "lab-generate-keypair",
+        aliceKeyDuration,
+        "success",
+      );
+
+      const bobKeyStartTime = performance.now();
+      let bobKeys;
+      try {
+        bobKeys = generateDHKeys();
+      } catch (error) {
+        await recordSecurityActivity(
+          request.currentUser._id,
+          "DH",
+          "lab-generate-keypair",
+          performance.now() - bobKeyStartTime,
+          "failed",
+        );
+        throw error;
+      }
+      const bobKeyDuration = performance.now() - bobKeyStartTime;
+      await recordSecurityActivity(
+        request.currentUser._id,
+        "DH",
+        "lab-generate-keypair",
+        bobKeyDuration,
+        "success",
+      );
+
+      // Alice uses her private key and Bob's public key.
+      const aliceSecretStartTime = performance.now();
+      let aliceSharedSecret;
+      try {
+        aliceSharedSecret = computeSharedSecret(
+          aliceKeys.privateKey,
+          bobKeys.publicKey,
+        );
+      } catch (error) {
+        await recordSecurityActivity(
+          request.currentUser._id,
+          "DH",
+          "lab-compute-shared-secret",
+          performance.now() - aliceSecretStartTime,
+          "failed",
+        );
+        throw error;
+      }
+      const aliceSecretDuration = performance.now() - aliceSecretStartTime;
+      await recordSecurityActivity(
+        request.currentUser._id,
+        "DH",
+        "lab-compute-shared-secret",
+        aliceSecretDuration,
+        "success",
+      );
+
+      // Bob uses his private key and Alice's public key.
+      const bobSecretStartTime = performance.now();
+      let bobSharedSecret;
+      try {
+        bobSharedSecret = computeSharedSecret(
+          bobKeys.privateKey,
+          aliceKeys.publicKey,
+        );
+      } catch (error) {
+        await recordSecurityActivity(
+          request.currentUser._id,
+          "DH",
+          "lab-compute-shared-secret",
+          performance.now() - bobSecretStartTime,
+          "failed",
+        );
+        throw error;
+      }
+      const bobSecretDuration = performance.now() - bobSecretStartTime;
+      await recordSecurityActivity(
+        request.currentUser._id,
+        "DH",
+        "lab-compute-shared-secret",
+        bobSecretDuration,
+        "success",
+      );
+
+      // Both sides must always calculate the same secret.
+      const secretsMatch = aliceSharedSecret === bobSharedSecret;
+
+      return response.json({
+        algorithm: "Diffie-Hellman",
+        group: "modp14",
+        keySizeBits: prime.length * 8,
+        encoding: "base64",
+        prime: prime.toString("base64"),
+        generator: generator.toString("base64"),
+        alice: {
+          publicKey: aliceKeys.publicKey,
+          privateKey: aliceKeys.privateKey,
+          sharedSecret: aliceSharedSecret,
+        },
+        bob: {
+          publicKey: bobKeys.publicKey,
+          privateKey: bobKeys.privateKey,
+          sharedSecret: bobSharedSecret,
+        },
+        secretsMatch,
+        durations: {
+          aliceKeyGenerationMs: aliceKeyDuration,
+          bobKeyGenerationMs: bobKeyDuration,
+          aliceSecretComputationMs: aliceSecretDuration,
+          bobSecretComputationMs: bobSecretDuration,
+        },
+      });
+    } catch (error) {
+      console.error("Lab DH demonstration failed:", error.message);
       return response.status(500).json({
         message: "Something went wrong. Please try again.",
       });
