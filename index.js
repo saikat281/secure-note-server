@@ -13,6 +13,7 @@ import session from "express-session";
 import MongoStore from "connect-mongo";
 import { MongoClient, ObjectId } from "mongodb";
 import { generateRSAKeys } from "./rsa.js";
+import { generateDHKeys, computeSharedSecret } from "./dh.js";
 
 // Load values from .env without printing any secrets.
 dotenv.config();
@@ -118,6 +119,7 @@ let database;
 let usersCollection;
 let notesCollection;
 let sharedNotesCollection;
+let dhExchangesCollection;
 
 // Signup limits.
 const saltRounds = 12;
@@ -598,6 +600,400 @@ app.get("/api/rsa/public-key", requireAuth, async (request, response) => {
   }
 });
 
+// Build the exchange object that is safe to send to the client.
+function getExchangeResponse(exchange) {
+  return {
+    id: exchange._id.toString(),
+    initiatorId: exchange.initiatorId.toString(),
+    initiatorPublicKey: exchange.initiatorPublicKey,
+    recipientId: exchange.recipientId.toString(),
+    recipientPublicKey: exchange.recipientPublicKey,
+    status: exchange.status,
+    createdAt:
+      exchange.createdAt instanceof Date
+        ? exchange.createdAt.toISOString()
+        : exchange.createdAt,
+    acceptedAt:
+      exchange.acceptedAt instanceof Date
+        ? exchange.acceptedAt.toISOString()
+        : exchange.acceptedAt,
+  };
+}
+
+// DH keys use the standard modp14 group, so public keys are 256 bytes.
+const dhKeyBytes = 256;
+const base64KeyPattern = /^[A-Za-z0-9+/]+={0,2}$/;
+
+// Check a Base64 key text and return a friendly error, or null when it is fine.
+function checkBase64Key(keyText, label) {
+  if (typeof keyText !== "string" || keyText.trim() === "") {
+    return `${label} must be a non-empty Base64 string.`;
+  }
+
+  if (!base64KeyPattern.test(keyText.trim())) {
+    return `${label} must be valid Base64 text.`;
+  }
+
+  const keyBuffer = Buffer.from(keyText.trim(), "base64");
+  if (keyBuffer.length === 0 || keyBuffer.length > dhKeyBytes) {
+    return `${label} must be 1 to ${dhKeyBytes} bytes.`;
+  }
+
+  return null;
+}
+
+// Check that a public key is a safe modp14 value (between 2 and prime - 2).
+function checkDHPublicKey(publicKey) {
+  const formatError = checkBase64Key(publicKey, "Public key");
+  if (formatError) {
+    return formatError;
+  }
+
+  const keyBuffer = Buffer.from(publicKey.trim(), "base64");
+  if (keyBuffer.length !== dhKeyBytes) {
+    return `Public key must be ${dhKeyBytes} bytes.`;
+  }
+
+  // BigInt lets us compare these very large numbers safely.
+  const primeBuffer = crypto.getDiffieHellman("modp14").getPrime();
+  const keyNumber = BigInt("0x" + keyBuffer.toString("hex"));
+  const primeNumber = BigInt("0x" + primeBuffer.toString("hex"));
+  if (keyNumber <= BigInt(1) || keyNumber >= primeNumber - BigInt(1)) {
+    return "Public key is not a valid Diffie-Hellman value.";
+  }
+
+  return null;
+}
+
+// Create a temporary DH key pair. The private key is returned once, never saved.
+app.post(
+  "/api/dh/generate-keys",
+  requireAuth,
+  checkTrustedOrigin,
+  checkCsrfToken,
+  (request, response) => {
+    // Never let the browser or a proxy cache these keys.
+    response.set("Cache-Control", "no-store");
+
+    try {
+      const generatedKeys = generateDHKeys();
+
+      return response.status(201).json({
+        message:
+          "Diffie-Hellman keys created. Save your private key; it is not stored.",
+        publicKey: generatedKeys.publicKey,
+        privateKey: generatedKeys.privateKey,
+      });
+    } catch (error) {
+      console.error("DH key generation failed:", error.message);
+      return response.status(500).json({
+        message: "Something went wrong. Please try again.",
+      });
+    }
+  },
+);
+
+// Start a DH exchange with another user by email.
+app.post(
+  "/api/dh/exchanges",
+  requireAuth,
+  checkTrustedOrigin,
+  checkCsrfToken,
+  async (request, response) => {
+    try {
+      if (!dhExchangesCollection || !usersCollection) {
+        return response.status(503).json({
+          message: "Database is not ready. Please try again.",
+        });
+      }
+
+      const body = request.body || {};
+
+      // Only accept text values and normalize the email like login does.
+      const recipientEmail =
+        typeof body.recipientEmail === "string"
+          ? body.recipientEmail.trim().toLowerCase()
+          : "";
+      const publicKey =
+        typeof body.publicKey === "string" ? body.publicKey.trim() : "";
+
+      if (!recipientEmail || !emailPattern.test(recipientEmail)) {
+        return response.status(400).json({
+          message: "Please enter a valid recipient email.",
+        });
+      }
+
+      // The initiator's public key must be a real modp14 value.
+      const publicKeyError = checkDHPublicKey(publicKey);
+      if (publicKeyError) {
+        return response.status(400).json({ message: publicKeyError });
+      }
+
+      const recipient = await usersCollection.findOne({
+        email: recipientEmail,
+      });
+      if (!recipient) {
+        return response.status(404).json({
+          message: "No account found with this email.",
+        });
+      }
+
+      // A user cannot start an exchange with themselves.
+      if (recipient._id.equals(request.currentUser._id)) {
+        return response.status(400).json({
+          message: "You cannot start an exchange with yourself.",
+        });
+      }
+
+      // Only public keys, ids, status and timestamps are saved.
+      const now = new Date();
+      const newExchange = {
+        initiatorId: request.currentUser._id,
+        initiatorPublicKey: publicKey,
+        recipientId: recipient._id,
+        recipientPublicKey: null,
+        status: "pending",
+        createdAt: now,
+        acceptedAt: null,
+      };
+
+      const insertResult = await dhExchangesCollection.insertOne(newExchange);
+      newExchange._id = insertResult.insertedId;
+
+      return response.status(201).json({
+        message: "Exchange request created.",
+        exchange: getExchangeResponse(newExchange),
+      });
+    } catch (error) {
+      console.error("Create DH exchange failed:", error.message);
+      return response.status(500).json({
+        message: "Something went wrong. Please try again.",
+      });
+    }
+  },
+);
+
+// List all exchanges where the logged-in user is a participant.
+app.get("/api/dh/exchanges", requireAuth, async (request, response) => {
+  try {
+    if (!dhExchangesCollection) {
+      return response.status(503).json({
+        message: "Database is not ready. Please try again.",
+      });
+    }
+
+    const userId = request.currentUser._id;
+    const exchanges = await dhExchangesCollection
+      .find({ $or: [{ initiatorId: userId }, { recipientId: userId }] })
+      .sort({ createdAt: -1 })
+      .toArray();
+
+    return response.json({
+      exchanges: exchanges.map(getExchangeResponse),
+    });
+  } catch (error) {
+    console.error("List DH exchanges failed:", error.message);
+    return response.status(500).json({
+      message: "Something went wrong. Please try again.",
+    });
+  }
+});
+
+// Only the intended recipient can accept and add their public key.
+app.patch(
+  "/api/dh/exchanges/:id/accept",
+  requireAuth,
+  checkTrustedOrigin,
+  checkCsrfToken,
+  async (request, response) => {
+    try {
+      if (!dhExchangesCollection) {
+        return response.status(503).json({
+          message: "Database is not ready. Please try again.",
+        });
+      }
+
+      const exchangeId = request.params.id;
+      if (!ObjectId.isValid(exchangeId)) {
+        return response.status(400).json({
+          message: "Exchange ID is invalid.",
+        });
+      }
+
+      const body = request.body || {};
+      const publicKey =
+        typeof body.publicKey === "string" ? body.publicKey.trim() : "";
+
+      const exchange = await dhExchangesCollection.findOne({
+        _id: new ObjectId(exchangeId),
+      });
+
+      if (!exchange) {
+        return response.status(404).json({
+          message: "Exchange not found.",
+        });
+      }
+
+      // The logged-in user must be the invited recipient.
+      if (!exchange.recipientId.equals(request.currentUser._id)) {
+        return response.status(403).json({
+          message: "Only the intended recipient can accept this exchange.",
+        });
+      }
+
+      if (exchange.status !== "pending") {
+        return response.status(409).json({
+          message: "This exchange has already been accepted.",
+        });
+      }
+
+      const publicKeyError = checkDHPublicKey(publicKey);
+      if (publicKeyError) {
+        return response.status(400).json({ message: publicKeyError });
+      }
+
+      // The status filter blocks two accepts arriving at the same time.
+      const updateResult = await dhExchangesCollection.findOneAndUpdate(
+        {
+          _id: new ObjectId(exchangeId),
+          recipientId: request.currentUser._id,
+          status: "pending",
+        },
+        {
+          $set: {
+            recipientPublicKey: publicKey,
+            status: "accepted",
+            acceptedAt: new Date(),
+          },
+        },
+        { returnDocument: "after" },
+      );
+
+      if (!updateResult) {
+        return response.status(409).json({
+          message: "This exchange has already been accepted.",
+        });
+      }
+
+      return response.json({
+        message: "Exchange accepted.",
+        exchange: getExchangeResponse(updateResult),
+      });
+    } catch (error) {
+      console.error("Accept DH exchange failed:", error.message);
+      return response.status(500).json({
+        message: "Something went wrong. Please try again.",
+      });
+    }
+  },
+);
+
+// Compute the shared secret from the participant's private key.
+app.post(
+  "/api/dh/exchanges/:id/compute-secret",
+  requireAuth,
+  checkTrustedOrigin,
+  checkCsrfToken,
+  async (request, response) => {
+    // The shared secret is sensitive, so never cache this response.
+    response.set("Cache-Control", "no-store");
+
+    try {
+      if (!dhExchangesCollection) {
+        return response.status(503).json({
+          message: "Database is not ready. Please try again.",
+        });
+      }
+
+      const exchangeId = request.params.id;
+      if (!ObjectId.isValid(exchangeId)) {
+        return response.status(400).json({
+          message: "Exchange ID is invalid.",
+        });
+      }
+
+      const body = request.body || {};
+      const privateKey =
+        typeof body.privateKey === "string" ? body.privateKey.trim() : "";
+
+      const privateKeyError = checkBase64Key(privateKey, "Private key");
+      if (privateKeyError) {
+        return response.status(400).json({ message: privateKeyError });
+      }
+
+      const exchange = await dhExchangesCollection.findOne({
+        _id: new ObjectId(exchangeId),
+      });
+
+      if (!exchange) {
+        return response.status(404).json({
+          message: "Exchange not found.",
+        });
+      }
+
+      const isInitiator = exchange.initiatorId.equals(request.currentUser._id);
+      const isRecipient = exchange.recipientId.equals(request.currentUser._id);
+
+      if (!isInitiator && !isRecipient) {
+        return response.status(403).json({
+          message: "You are not part of this exchange.",
+        });
+      }
+
+      // Both sides must accept before any secret can be computed.
+      if (exchange.status !== "accepted") {
+        return response.status(409).json({
+          message: "Exchange must be accepted before computing the secret.",
+        });
+      }
+
+      const myPublicKey = isInitiator
+        ? exchange.initiatorPublicKey
+        : exchange.recipientPublicKey;
+      const otherPublicKey = isInitiator
+        ? exchange.recipientPublicKey
+        : exchange.initiatorPublicKey;
+
+      // Build the public key from the submitted private key.
+      // It must match the key this user registered in the exchange.
+      const prime = crypto.getDiffieHellman("modp14").getPrime();
+      const dh = crypto.createDiffieHellman(prime);
+      dh.setPrivateKey(Buffer.from(privateKey, "base64"));
+      // generateKeys() keeps the loaded private key and builds its public key.
+      dh.generateKeys();
+      const derivedPublicKey = dh.getPublicKey().toString("base64");
+
+      if (derivedPublicKey !== myPublicKey) {
+        return response.status(400).json({
+          message: "Private key does not match your registered public key.",
+        });
+      }
+
+      let sharedSecret;
+      try {
+        sharedSecret = computeSharedSecret(privateKey, otherPublicKey);
+      } catch (secretError) {
+        // Do not show crypto internals to the client.
+        return response.status(400).json({
+          message:
+            "Could not compute the shared secret. Check the private key and exchange keys.",
+        });
+      }
+
+      // The secret is returned to the client only. It is never saved or logged.
+      return response.json({
+        message: "Shared secret computed successfully.",
+        sharedSecret,
+      });
+    } catch (error) {
+      console.error("Compute DH secret failed:", error.message);
+      return response.status(500).json({
+        message: "Something went wrong. Please try again.",
+      });
+    }
+  },
+);
+
 // Build the note object that is safe to send to the client.
 function getNoteResponse(note) {
   return {
@@ -925,12 +1321,17 @@ async function startServer() {
     usersCollection = database.collection("users");
     notesCollection = database.collection("notes");
     sharedNotesCollection = database.collection("sharedNotes");
+    dhExchangesCollection = database.collection("dhExchanges");
 
     // One account per email, enforced by the database itself.
     await usersCollection.createIndex({ email: 1 }, { unique: true });
 
     // Looking up a user's notes is faster with this index.
     await notesCollection.createIndex({ ownerId: 1, updatedAt: -1 });
+
+    // DH exchange lists are looked up by each participant.
+    await dhExchangesCollection.createIndex({ initiatorId: 1, createdAt: -1 });
+    await dhExchangesCollection.createIndex({ recipientId: 1, status: 1 });
 
     app.listen(port, () => {
       console.log(`Server is running on http://localhost:${port}`);
