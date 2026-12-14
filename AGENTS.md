@@ -27,7 +27,7 @@
 
 Follow AGENTS.md. Review existing index.js and package.json.
 
-Implement B02: Manual Signup API.
+## Implement B02: Manual Signup API.
 
 - Create POST /api/auth/signup in index.js.
 - Accept name, email and password.

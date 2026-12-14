@@ -1,28 +1,63 @@
 // Secure Note backend - Phase 1: Server Foundation
 // Phase 2: Manual signup API
+// Phase 3: Manual login and session management
 // All backend APIs stay in this file for now.
 
 import express from "express";
 import cors from "cors";
 import dns from "node:dns";
+import crypto from "node:crypto";
 import dotenv from "dotenv";
 import bcrypt from "bcrypt";
-import { MongoClient } from "mongodb";
+import session from "express-session";
+import MongoStore from "connect-mongo";
+import { MongoClient, ObjectId } from "mongodb";
 
 // Load values from .env without printing any secrets.
 dotenv.config();
 
 const app = express();
 
-// Basic Express setup.
-app.use(cors({ origin: process.env.CLIENT_URL || "*" }));
-app.use(express.json());
-
 // Server and database settings.
 const port = Number(process.env.PORT) || 5000;
 const databaseName = process.env.DB_NAME || "secureNote";
 const mongoUri = process.env.MONGODB_URI;
+const clientUrl = process.env.CLIENT_URL || "http://localhost:3000";
 const retryDelayMs = 5000;
+const isProduction = process.env.NODE_ENV === "production";
+
+// Browser origins that may call the API.
+const allowedOrigins = [
+  clientUrl,
+  `http://localhost:${port}`,
+  `http://127.0.0.1:${port}`,
+];
+
+// Session settings. The app must not start without a secret.
+const sessionSecret = process.env.SESSION_SECRET;
+const sessionCookieName = "secureNoteSession";
+const sessionLifetimeMs = 24 * 60 * 60 * 1000; // 24 hours in milliseconds
+
+if (!sessionSecret) {
+  console.error("SESSION_SECRET is missing. Please add it to the .env file.");
+  process.exit(1);
+}
+
+// Basic Express setup. Credentials let the browser store the session cookie.
+// Only the allowed frontend origins receive CORS headers.
+app.use(
+  cors({
+    origin(origin, callback) {
+      // Requests without an Origin header (curl, mobile app) are allowed.
+      if (!origin || allowedOrigins.includes(origin)) {
+        return callback(null, true);
+      }
+      return callback(null, false);
+    },
+    credentials: true,
+  }),
+);
+app.use(express.json());
 
 // Some local DNS proxies cannot answer SRV lookups used by mongodb+srv.
 // Use public DNS only when the system resolver points to this computer.
@@ -33,6 +68,49 @@ const onlyLoopbackDns = systemDnsServers.every(
 if (mongoUri?.startsWith("mongodb+srv://") && onlyLoopbackDns) {
   dns.setServers(["1.1.1.1", "8.8.8.8"]);
 }
+
+// The session store needs the database connection string.
+if (!mongoUri) {
+  console.error("MONGODB_URI is missing. Please add it to the .env file.");
+  process.exit(1);
+}
+
+// Sessions are saved in the same MongoDB database, so logins survive a restart.
+const sessionStore = MongoStore.create({
+  mongoUrl: mongoUri,
+  dbName: databaseName,
+  collectionName: "sessions",
+  ttl: sessionLifetimeMs / 1000, // connect-mongo counts in seconds
+});
+
+// Cookie settings used by the session and by logout.
+// Production notes:
+// - Serve the API over HTTPS, otherwise browsers drop "secure" cookies.
+// - Behind a proxy (Render, Railway, Nginx), also call app.set("trust proxy", 1)
+//   so Express knows the original request was HTTPS.
+// - sameSite "lax" stops the cookie being sent on cross-site POST requests,
+//   which is our first basic defense against CSRF.
+const sessionCookieSettings = {
+  httpOnly: true, // Page JavaScript cannot read the cookie.
+  secure: isProduction, // HTTPS only in production.
+  sameSite: "lax",
+  path: "/",
+};
+
+// Attach a login session to every request, read from the session cookie.
+app.use(
+  session({
+    name: sessionCookieName,
+    secret: sessionSecret,
+    store: sessionStore,
+    resave: false,
+    saveUninitialized: false,
+    cookie: {
+      ...sessionCookieSettings,
+      maxAge: sessionLifetimeMs,
+    },
+  }),
+);
 
 // These references are filled after the database connection succeeds.
 let database;
@@ -81,6 +159,144 @@ function validateSignupInput(name, email, password) {
   }
 
   return errors;
+}
+
+// Build the user object that is safe to send to the client.
+function getSafeUser(user) {
+  return {
+    id: user._id.toString(),
+    name: user.name,
+    email: user.email,
+    createdAt:
+      user.createdAt instanceof Date
+        ? user.createdAt.toISOString()
+        : user.createdAt,
+  };
+}
+
+// Create a random token that the frontend must send back on state changes.
+function createCsrfToken() {
+  return crypto.randomBytes(32).toString("hex");
+}
+
+// Basic CSRF check: compare the header with the token stored in the session.
+function checkCsrfToken(request, response, next) {
+  const sessionToken = request.session ? request.session.csrfToken : null;
+  const requestToken = request.get("x-csrf-token");
+
+  if (
+    typeof sessionToken !== "string" ||
+    typeof requestToken !== "string" ||
+    sessionToken.length !== requestToken.length
+  ) {
+    return response.status(403).json({
+      message: "Invalid or missing CSRF token.",
+    });
+  }
+
+  const sameToken = crypto.timingSafeEqual(
+    Buffer.from(sessionToken),
+    Buffer.from(requestToken),
+  );
+
+  if (!sameToken) {
+    return response.status(403).json({
+      message: "Invalid or missing CSRF token.",
+    });
+  }
+
+  next();
+}
+
+// Block state-changing browser requests from origins we do not trust.
+// A request without an Origin header (curl, mobile app) is allowed.
+function checkTrustedOrigin(request, response, next) {
+  const origin = request.get("origin");
+  if (origin && !allowedOrigins.includes(origin)) {
+    return response.status(403).json({
+      message: "Blocked cross-site request.",
+    });
+  }
+
+  next();
+}
+
+// Simple login rate limit kept in memory.
+// It resets when the server restarts and is shared by only this process.
+const loginAttemptWindowMs = 15 * 60 * 1000; // 15 minutes
+const maximumLoginAttempts = 5;
+const loginAttempts = new Map();
+
+function getLoginAttemptKey(request, email) {
+  return `${request.ip}|${email}`;
+}
+
+function isLoginRateLimited(attemptKey) {
+  const record = loginAttempts.get(attemptKey);
+  if (!record) {
+    return false;
+  }
+
+  // Forget old records so the window starts again.
+  if (Date.now() - record.firstAttemptAt > loginAttemptWindowMs) {
+    loginAttempts.delete(attemptKey);
+    return false;
+  }
+
+  return record.count >= maximumLoginAttempts;
+}
+
+function recordFailedLogin(attemptKey) {
+  const record = loginAttempts.get(attemptKey);
+  if (!record || Date.now() - record.firstAttemptAt > loginAttemptWindowMs) {
+    loginAttempts.set(attemptKey, { count: 1, firstAttemptAt: Date.now() });
+    return;
+  }
+
+  record.count += 1;
+}
+
+// One correct login clears the failed attempts for that email and IP.
+function clearLoginAttempts(attemptKey) {
+  loginAttempts.delete(attemptKey);
+}
+
+// Reusable middleware that only lets logged-in users continue.
+async function requireAuth(request, response, next) {
+  try {
+    if (!usersCollection) {
+      return response.status(503).json({
+        message: "Database is not ready. Please try again.",
+      });
+    }
+
+    const userId = request.session ? request.session.userId : null;
+    if (!userId || !ObjectId.isValid(userId)) {
+      return response.status(401).json({
+        message: "You must be logged in.",
+      });
+    }
+
+    const user = await usersCollection.findOne({ _id: new ObjectId(userId) });
+    if (!user) {
+      // The account no longer exists, so remove the old session too.
+      return request.session.destroy(() => {
+        response.clearCookie(sessionCookieName, sessionCookieSettings);
+        response.status(401).json({
+          message: "You must be logged in.",
+        });
+      });
+    }
+
+    // Routes can use request.currentUser after this middleware.
+    request.currentUser = user;
+    next();
+  } catch (error) {
+    console.error("Auth check failed:", error.message);
+    response.status(500).json({
+      message: "Something went wrong. Please try again.",
+    });
+  }
 }
 
 // Simple root endpoint so we can confirm the API is running.
@@ -169,6 +385,118 @@ app.post("/api/auth/signup", async (request, response) => {
       message: "Something went wrong. Please try again.",
     });
   }
+});
+
+// Login endpoint: check the password and start a new session.
+app.post("/api/auth/login", checkTrustedOrigin, async (request, response) => {
+  try {
+    if (!usersCollection) {
+      return response.status(503).json({
+        message: "Database is not ready. Please try again.",
+      });
+    }
+
+    const body = request.body || {};
+
+    // Normalize the email the same way as signup, then check both fields.
+    const email =
+      typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
+    const password = typeof body.password === "string" ? body.password : "";
+
+    if (!email || !emailPattern.test(email) || !password) {
+      return response.status(400).json({
+        message: "Please enter a valid email and password.",
+      });
+    }
+
+    // Stop repeated guessing from the same IP and email pair.
+    const attemptKey = getLoginAttemptKey(request, email);
+    if (isLoginRateLimited(attemptKey)) {
+      response.set("Retry-After", String(loginAttemptWindowMs / 1000));
+      return response.status(429).json({
+        message: "Too many login attempts. Please try again later.",
+      });
+    }
+
+    const user = await usersCollection.findOne({ email });
+
+    // Only compare when the account exists and has a stored hash.
+    let passwordMatches = false;
+    if (user && typeof user.passwordHash === "string") {
+      passwordMatches = await bcrypt.compare(password, user.passwordHash);
+    }
+
+    // One generic message, so attackers cannot tell which part was wrong.
+    if (!user || !passwordMatches) {
+      recordFailedLogin(attemptKey);
+      return response.status(401).json({
+        message: "Invalid email or password.",
+      });
+    }
+
+    clearLoginAttempts(attemptKey);
+
+    // Create a fresh session id after login to prevent session fixation.
+    request.session.regenerate((regenerateError) => {
+      if (regenerateError) {
+        console.error("Session regenerate failed:", regenerateError.message);
+        return response.status(500).json({
+          message: "Something went wrong. Please try again.",
+        });
+      }
+
+      // Store only the user id in the session. Nothing secret goes here.
+      request.session.userId = user._id.toString();
+      request.session.csrfToken = createCsrfToken();
+
+      request.session.save((saveError) => {
+        if (saveError) {
+          console.error("Session save failed:", saveError.message);
+          return response.status(500).json({
+            message: "Something went wrong. Please try again.",
+          });
+        }
+
+        // Send safe user information plus the CSRF token for later requests.
+        response.status(200).json({
+          message: "Logged in successfully.",
+          user: getSafeUser(user),
+          csrfToken: request.session.csrfToken,
+        });
+      });
+    });
+  } catch (error) {
+    // Log the reason only, never passwords or password hashes.
+    console.error("Login failed:", error.message);
+    response.status(500).json({
+      message: "Something went wrong. Please try again.",
+    });
+  }
+});
+
+// Return the current user when a valid session exists.
+app.get("/api/auth/me", requireAuth, (request, response) => {
+  response.json({
+    user: getSafeUser(request.currentUser),
+    csrfToken: request.session.csrfToken,
+  });
+});
+
+// Logout endpoint: destroy the session and remove its cookie.
+app.post("/api/auth/logout", checkCsrfToken, (request, response) => {
+  request.session.destroy((error) => {
+    if (error) {
+      console.error("Logout failed:", error.message);
+      return response.status(500).json({
+        message: "Something went wrong. Please try again.",
+      });
+    }
+
+    response.clearCookie(sessionCookieName, sessionCookieSettings);
+    response.json({
+      message: "Logged out successfully.",
+    });
+  });
 });
 
 // Return JSON instead of HTML when a request body is not valid JSON.
