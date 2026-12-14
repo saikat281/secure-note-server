@@ -41,6 +41,9 @@ Keep this layout small. Do not add new files unless truly necessary.
 5. **Core RSA** - `rsa.js` key generation (2048-bit, PEM) and RSA-OAEP/SHA-256 encrypt/decrypt.
 6. **RSA key management backend** - generate a key pair per user, store only the public key, return the private key once.
 7. **B08.1 Core classical DH** - `dh.js` with `generateDHKeys()` and `computeSharedSecret()` using the standard modp14 (2048-bit) group; preserved for the Security Lab.
+8. **B09.1 RSA note sharing** - encrypted note snapshots, sent/received lists and recipient-side decryption.
+9. **B09.2 Send note integration** - completed by the frontend teammate; frontend code is not in this backend repo.
+10. **B10.1 Security activity monitor** - `securityActivities` collection plus protected list/clear APIs.
 
 ## API Endpoints
 
@@ -54,6 +57,8 @@ Keep this layout small. Do not add new files unless truly necessary.
 | POST | `/api/auth/logout` | CSRF | Destroy session and clear cookie |
 | POST | `/api/rsa/generate-keys` | session + origin + CSRF | Create RSA pair, private key returned once (201, 409) |
 | GET | `/api/rsa/public-key` | session | Current user's public key (404 with `hasKey: false` if none) |
+| GET | `/api/security/activities` | session | Current user's 100 newest security activities |
+| DELETE | `/api/security/activities` | session + origin + CSRF | Clear only the current user's activity history |
 | POST | `/api/notes` | session + origin + CSRF | Create note |
 | GET | `/api/notes` | session | List own notes, newest update first |
 | GET | `/api/notes/:id` | session | Read one own note |
@@ -68,10 +73,11 @@ Database: `secureNote` by default (`DB_NAME` overrides it).
 
 - `users` - `name`, `email` (lowercase, unique index), `passwordHash`, `createdAt`, optional `rsaPublicKey`, optional `rsaKeyCreatedAt`.
 - `notes` - `ownerId`, `title`, `content`, `createdAt`, `updatedAt`; index on `ownerId, updatedAt`.
-- `sharedNotes` - reserved, not used yet.
+- `sharedNotes` - `noteId`, `senderId`, `recipientId`, `encryptedContent`, `algorithm` (`RSA-OAEP-SHA-256`), `createdAt`; indexes on sender and recipient.
+- `securityActivities` - `userId`, `algorithm`, `operation`, `duration` (milliseconds), `status` (`success` or `failed`), `createdAt`; index on `userId, createdAt`.
 - `sessions` - managed by `connect-mongo`.
 
-Only public RSA keys are stored. Private RSA and DH keys are never saved or logged. A leftover `dhExchanges` collection exists in the current database with 0 documents; the code no longer references it, and it must not be dropped automatically.
+Only public RSA keys are stored. Private RSA/DH keys, shared secrets, note plaintext and decrypted text are never saved in activity records or logs. The old `dhExchanges` collection no longer exists in the database and is not referenced by the code.
 
 ## Authentication and Security Rules
 
@@ -87,6 +93,7 @@ Only public RSA keys are stored. Private RSA and DH keys are never saved or logg
 - Never expose or overwrite environment secrets. `.env.example` should contain placeholders only; replace any real credentials found there.
 - The only allowed security algorithms are bcrypt hashing, RSA and classical Diffie-Hellman. No ECDH, no JWT, no Better Auth, no Firebase, no Mongoose.
 - Diffie-Hellman always uses the standardized modp14 (2048-bit) group and is used only in Security Lab work, not by production APIs. Keys and shared secrets are Base64 text and are never logged or stored.
+- Security activities store only user id, algorithm, operation, measured duration, status and timestamp. The user id always comes from the session, and there is no public activity creation API.
 
 ## B09.1: RSA Note Sharing Backend (completed)
 
@@ -135,21 +142,59 @@ Indexes: `{ senderId: 1, createdAt: -1 }`, `{ recipientId: 1, createdAt: -1 }`.
 
 No plaintext title/content and no private keys are stored in `sharedNotes`. Shared records are independent snapshots (editing/deleting original note does not change them).
 
+## B10.1: Security Activity Monitor Backend (completed)
+
+### Changed files
+
+- `index.js` - added `recordSecurityActivity()`, the `securityActivities` collection and index, activity recording in signup/login/RSA key generation/note encryption/note decryption, and two protected APIs.
+- `AGENTS.md` - recorded B10.1.
+
+`rsa.js`, `dh.js`, `package.json` and all existing API responses were left unchanged.
+
+### Activity recording
+
+Each record stores only `userId`, `algorithm`, `operation`, `duration`, `status` and `createdAt`. Durations are measured with `performance.now()` around the real crypto call only. Validation failures are not recorded as crypto operations.
+
+| Operation | Algorithm | Recorded when |
+| --- | --- | --- |
+| `hash-password` | `bcrypt` | Signup hashing, after the user is created (`success`) |
+| `verify-password` | `bcrypt` | Existing user's hash is compared (`success` or `failed`) |
+| `generate-keypair` | `RSA` | Real key generation attempt (failed on exception, success after saving) |
+| `encrypt-note` | `RSA` | Real `encryptMessage()` call (failed on exception, success after saving) |
+| `decrypt-note` | `RSA` | Real `decryptMessage()` call (`success` or `failed`) |
+
+`recordSecurityActivity()` catches its own errors, so an insert problem never breaks authentication or encryption.
+
+### API contracts
+
+- `GET /api/security/activities` (session): up to 100 newest activities for the session user, response `{ activities: [{ id, algorithm, operation, duration, status, createdAt }] }`.
+- `DELETE /api/security/activities` (session + trusted origin + CSRF): deletes only the session user's records, response `{ message, deletedCount }`.
+
+### B10.1 test results
+
+44 checks passed with disposable accounts: signup hashing, failed and successful password verification, RSA key generation, note encryption and decryption activities appeared with real positive durations; a real failed decryption was stored as `failed`; newest-first order worked; users could not read or clear each other's history; 401/403/CSRF/origin checks passed; signup and login still worked while activity inserts were forced to fail; stored records had only the allowed fields and no password, private key, note text or ciphertext. Existing auth, notes, RSA and shared-note APIs passed smoke checks. Test users, activities, notes, shared notes and sessions were removed.
+
 ## Current Status and Next Phase
 
 All backend phases above are implemented and manually tested. No automated tests.
 
 **B08.1 (completed and preserved):** `dh.js` is unchanged and still exports `generateDHKeys()` and `computeSharedSecret()` using the standard modp14 (2048-bit) group with Base64 keys and secrets. It is kept for the Security Lab only.
 
-**B08.2 (removed):** the five `/api/dh/...` endpoints, `getExchangeResponse()`, `checkBase64Key()`, `checkDHPublicKey()`, the DH import, the `dhExchangesCollection` reference and its index creation code were removed from `index.js`. `dh.js` and `rsa.js` were not modified, and no database records or collections were dropped.
+**B08.2 (removed):** the five `/api/dh/...` endpoints, `getExchangeResponse()`, `checkBase64Key()`, `checkDHPublicKey()`, the DH import, the `dhExchangesCollection` reference and its index creation code were removed from `index.js`. `dh.js` and `rsa.js` were not modified. `dhExchanges` was later dropped by the cleanup commit and is no longer referenced.
 
 **B08.3:** skipped. DH is no longer part of the production roadmap.
 
 **B09.1 (completed):** RSA encrypted note sharing backend implemented with the 4 endpoints above. Manual API tests passed (disposable accounts): successful share + decrypt; sent/received isolation; wrong private key rejected; unauthorized decrypt rejected; unknown recipient/recipient without RSA key rejected; self-share and non-owner share rejected; invalid ObjectIds/missing fields rejected; exact 190-byte payload accepted and decrypted; 191-byte and oversized Unicode payloads rejected; auth/origin/CSRF protection enforced; editing/deleting original note did not affect shared snapshot; MongoDB shared-note docs contained only encrypted snapshot/metadata (no plaintext title/content, no private key). Existing auth, notes, and RSA APIs still passed smoke checks. Disposable test users/notes/shared records/sessions were cleaned up.
 
+**B09.2 (completed):** send-note frontend integration was completed separately by the frontend teammate. No frontend code lives in this backend repository.
+
+**B09.3 (pending):** remaining frontend integration. It will be implemented separately and is not blocking B10.1.
+
+**B10.1 (completed):** security activity monitor backend implemented with the `securityActivities` collection, `recordSecurityActivity()`, recording for bcrypt hashing/verification and RSA key generation/note encryption/note decryption, and the two protected activity APIs described above. DH recording is deferred to B11.
+
 **Blockers:** none.
 
-**Next phase:** B09.2 Send Note Frontend Integration.
+**Next phase:** B10.2 after B09.3 is completed.
 
 After every implementation phase, update this file with: completed phase, changed files, features, test results, blockers and the next phase. Do not paste full prompts or secrets.
 

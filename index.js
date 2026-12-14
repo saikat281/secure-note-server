@@ -12,6 +12,7 @@ import bcrypt from "bcrypt";
 import session from "express-session";
 import MongoStore from "connect-mongo";
 import { MongoClient, ObjectId } from "mongodb";
+import { performance } from "node:perf_hooks";
 import { generateRSAKeys, encryptMessage, decryptMessage } from "./rsa.js";
 
 // Load values from .env without printing any secrets.
@@ -118,6 +119,7 @@ let database;
 let usersCollection;
 let notesCollection;
 let sharedNotesCollection;
+let securityActivitiesCollection;
 
 // Signup limits.
 const saltRounds = 12;
@@ -300,6 +302,34 @@ async function requireAuth(request, response, next) {
   }
 }
 
+// Save one security activity in the database.
+// This function never throws, so a logging problem cannot break the main API.
+async function recordSecurityActivity(
+  userId,
+  algorithm,
+  operation,
+  duration,
+  status,
+) {
+  if (!securityActivitiesCollection) {
+    return;
+  }
+
+  try {
+    await securityActivitiesCollection.insertOne({
+      userId,
+      algorithm,
+      operation,
+      duration: Math.round(duration * 1000) / 1000, // keep milliseconds readable
+      status,
+      createdAt: new Date(),
+    });
+  } catch (error) {
+    // Only log the short reason, never any secret data.
+    console.error("Security activity recording failed:", error.message);
+  }
+}
+
 // Simple root endpoint so we can confirm the API is running.
 app.get("/", (request, response) => {
   response.json({
@@ -351,7 +381,9 @@ app.post("/api/auth/signup", async (request, response) => {
     }
 
     // Hash the password with bcrypt. The plain password is never stored or logged.
+    const hashStartTime = performance.now();
     const passwordHash = await bcrypt.hash(password, saltRounds);
+    const hashDuration = performance.now() - hashStartTime;
 
     const newUser = {
       name,
@@ -361,6 +393,15 @@ app.post("/api/auth/signup", async (request, response) => {
     };
 
     const insertResult = await usersCollection.insertOne(newUser);
+
+    // Record the hashing only after the account was created successfully.
+    await recordSecurityActivity(
+      insertResult.insertedId,
+      "bcrypt",
+      "hash-password",
+      hashDuration,
+      "success",
+    );
 
     // Send back safe user information only, never the password hash.
     response.status(201).json({
@@ -424,7 +465,19 @@ app.post("/api/auth/login", checkTrustedOrigin, async (request, response) => {
     // Only compare when the account exists and has a stored hash.
     let passwordMatches = false;
     if (user && typeof user.passwordHash === "string") {
+      // Measure only the real bcrypt comparison.
+      const verifyStartTime = performance.now();
       passwordMatches = await bcrypt.compare(password, user.passwordHash);
+      const verifyDuration = performance.now() - verifyStartTime;
+
+      // A wrong password is a real verification failure for this account.
+      await recordSecurityActivity(
+        user._id,
+        "bcrypt",
+        "verify-password",
+        verifyDuration,
+        passwordMatches ? "success" : "failed",
+      );
     }
 
     // One generic message, so attackers cannot tell which part was wrong.
@@ -526,7 +579,22 @@ app.post(
       }
 
       // Create a new 2048-bit RSA key pair.
-      const generatedKeys = await generateRSAKeys();
+      const keyStartTime = performance.now();
+      let generatedKeys;
+      try {
+        generatedKeys = await generateRSAKeys();
+      } catch (keyError) {
+        // Record a real failed key generation, then let the outer catch reply.
+        await recordSecurityActivity(
+          request.currentUser._id,
+          "RSA",
+          "generate-keypair",
+          performance.now() - keyStartTime,
+          "failed",
+        );
+        throw keyError;
+      }
+      const keyDuration = performance.now() - keyStartTime;
       const keyCreatedAt = new Date();
 
       // Save only the public key. The filter also blocks concurrent overwrites.
@@ -546,6 +614,15 @@ app.post(
           message: "An RSA key pair already exists for this account.",
         });
       }
+
+      // The key pair was generated and saved, so record the success.
+      await recordSecurityActivity(
+        request.currentUser._id,
+        "RSA",
+        "generate-keypair",
+        keyDuration,
+        "success",
+      );
 
       // Return both keys only this one time. The private key is not stored.
       return response.status(201).json({
@@ -1002,10 +1079,25 @@ app.post(
       }
 
       // Encrypt the note snapshot with the recipient's public key.
-      const encryptedContent = encryptMessage(
-        notePayload,
-        recipientUser.rsaPublicKey,
-      );
+      const encryptStartTime = performance.now();
+      let encryptedContent;
+      try {
+        encryptedContent = encryptMessage(
+          notePayload,
+          recipientUser.rsaPublicKey,
+        );
+      } catch (encryptError) {
+        // Record a real failed encryption, then let the outer catch reply.
+        await recordSecurityActivity(
+          request.currentUser._id,
+          "RSA",
+          "encrypt-note",
+          performance.now() - encryptStartTime,
+          "failed",
+        );
+        throw encryptError;
+      }
+      const encryptDuration = performance.now() - encryptStartTime;
 
       // Save only the encrypted snapshot and sharing details.
       const sharedNote = {
@@ -1018,6 +1110,15 @@ app.post(
       };
 
       const insertResult = await sharedNotesCollection.insertOne(sharedNote);
+
+      // The encryption really ran, so record its measured duration.
+      await recordSecurityActivity(
+        request.currentUser._id,
+        "RSA",
+        "encrypt-note",
+        encryptDuration,
+        "success",
+      );
 
       return response.status(201).json({
         message: "Note shared successfully.",
@@ -1221,13 +1322,32 @@ app.post(
 
       // Decrypt the stored ciphertext using the recipient's private key.
       let decryptedText = "";
+      const decryptStartTime = performance.now();
       try {
         decryptedText = decryptMessage(sharedNote.encryptedContent, privateKey);
       } catch (error) {
+        // Record the real failed decryption attempt.
+        await recordSecurityActivity(
+          request.currentUser._id,
+          "RSA",
+          "decrypt-note",
+          performance.now() - decryptStartTime,
+          "failed",
+        );
         return response.status(400).json({
           message: "Could not decrypt this shared note. Check the private key.",
         });
       }
+      const decryptDuration = performance.now() - decryptStartTime;
+
+      // Record the successful decryption after it really finished.
+      await recordSecurityActivity(
+        request.currentUser._id,
+        "RSA",
+        "decrypt-note",
+        decryptDuration,
+        "success",
+      );
 
       // Turn the decrypted JSON text back into a note object.
       let decryptedNote = null;
@@ -1269,6 +1389,75 @@ app.post(
   },
 );
 
+// Return the current user's recent security activities, newest first.
+app.get("/api/security/activities", requireAuth, async (request, response) => {
+  try {
+    if (!securityActivitiesCollection) {
+      return response.status(503).json({
+        message: "Database is not ready. Please try again.",
+      });
+    }
+
+    // The user id comes from the session, never from the request.
+    const activities = await securityActivitiesCollection
+      .find({ userId: request.currentUser._id })
+      .sort({ createdAt: -1 })
+      .limit(100)
+      .toArray();
+
+    return response.json({
+      activities: activities.map((activity) => ({
+        id: activity._id.toString(),
+        algorithm: activity.algorithm,
+        operation: activity.operation,
+        duration: activity.duration,
+        status: activity.status,
+        createdAt:
+          activity.createdAt instanceof Date
+            ? activity.createdAt.toISOString()
+            : activity.createdAt,
+      })),
+    });
+  } catch (error) {
+    console.error("List security activities failed:", error.message);
+    return response.status(500).json({
+      message: "Something went wrong. Please try again.",
+    });
+  }
+});
+
+// Clear only the current user's security activity history.
+app.delete(
+  "/api/security/activities",
+  requireAuth,
+  checkTrustedOrigin,
+  checkCsrfToken,
+  async (request, response) => {
+    try {
+      if (!securityActivitiesCollection) {
+        return response.status(503).json({
+          message: "Database is not ready. Please try again.",
+        });
+      }
+
+      // The filter uses the session user id, so other histories stay safe.
+      const deleteResult = await securityActivitiesCollection.deleteMany({
+        userId: request.currentUser._id,
+      });
+
+      return response.json({
+        message: "Security activity history cleared.",
+        deletedCount: deleteResult.deletedCount,
+      });
+    } catch (error) {
+      console.error("Clear security activities failed:", error.message);
+      return response.status(500).json({
+        message: "Something went wrong. Please try again.",
+      });
+    }
+  },
+);
+
 // Return JSON instead of HTML when a request body is not valid JSON.
 app.use((error, request, response, next) => {
   if (error.type === "entity.parse.failed") {
@@ -1302,6 +1491,7 @@ async function startServer() {
     usersCollection = database.collection("users");
     notesCollection = database.collection("notes");
     sharedNotesCollection = database.collection("sharedNotes");
+    securityActivitiesCollection = database.collection("securityActivities");
 
     // One account per email, enforced by the database itself.
     await usersCollection.createIndex({ email: 1 }, { unique: true });
@@ -1312,6 +1502,12 @@ async function startServer() {
     // These indexes make shared note lookups faster.
     await sharedNotesCollection.createIndex({ senderId: 1, createdAt: -1 });
     await sharedNotesCollection.createIndex({ recipientId: 1, createdAt: -1 });
+
+    // Activities are always read per user, newest first.
+    await securityActivitiesCollection.createIndex({
+      userId: 1,
+      createdAt: -1,
+    });
 
     app.listen(port, () => {
       console.log(`Server is running on http://localhost:${port}`);
