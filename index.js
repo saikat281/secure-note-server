@@ -538,21 +538,26 @@ app.get("/api/auth/me", requireAuth, (request, response) => {
 });
 
 // Logout endpoint: destroy the session and remove its cookie.
-app.post("/api/auth/logout", checkCsrfToken, (request, response) => {
-  request.session.destroy((error) => {
-    if (error) {
-      console.error("Logout failed:", error.message);
-      return response.status(500).json({
-        message: "Something went wrong. Please try again.",
-      });
-    }
+app.post(
+  "/api/auth/logout",
+  checkTrustedOrigin,
+  checkCsrfToken,
+  (request, response) => {
+    request.session.destroy((error) => {
+      if (error) {
+        console.error("Logout failed:", error.message);
+        return response.status(500).json({
+          message: "Something went wrong. Please try again.",
+        });
+      }
 
-    response.clearCookie(sessionCookieName, sessionCookieSettings);
-    response.json({
-      message: "Logged out successfully.",
+      response.clearCookie(sessionCookieName, sessionCookieSettings);
+      response.json({
+        message: "Logged out successfully.",
+      });
     });
-  });
-});
+  },
+);
 
 // Generate an RSA key pair for the logged-in user.
 // Only the public key is stored in MongoDB. The private key is returned once.

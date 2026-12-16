@@ -1,12 +1,12 @@
 {
   "name": "secure-note-server",
   "version": "1.0.0",
-  "description": "",
+  "description": "Backend API for the Secure Note educational security project (bcrypt, RSA, classical Diffie-Hellman lab).",
   "main": "index.js",
   "scripts": {
     "start": "node index.js",
     "dev": "node --watch index.js",
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "test": "node --check index.js && node --check rsa.js && node --check dh.js"
   },
   "keywords": [],
   "type": "module",
@@ -18,8 +18,5 @@
     "express": "^5.3.0",
     "express-session": "^1.19.0",
     "mongodb": "^7.10.0"
-  },
-  "devDependencies": {
-    "nodemon": "^3.1.14"
   }
 }
